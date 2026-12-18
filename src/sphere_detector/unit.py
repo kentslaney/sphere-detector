@@ -63,3 +63,16 @@ jax_out = jax_density(input_data)
 fmt_kw = {"sep": "\n", "end": "\n\n"}
 print("CoreML", *[cml_out[k] for k in cml_model.output_description], **fmt_kw)
 print("Jax", *jax_out, **fmt_kw)
+
+# The model accepts float16 depth, while numerically sensitive detector
+# calculations remain in float32. Compare the leading detection: lower-ranked
+# candidates can swap order when their scores are very close.
+cml_scores, cml_boxes = (np.asarray(cml_out[k]) for k in cml_model.output_description)
+jax_scores, jax_boxes = map(np.asarray, jax_out)
+assert np.isfinite(cml_scores).all() and np.isfinite(cml_boxes).all()
+assert np.isfinite(jax_scores).all() and np.isfinite(jax_boxes).all()
+assert cml_scores[0] > 0 and jax_scores[0] > 0
+np.testing.assert_allclose(cml_scores[0], jax_scores[0], rtol=0.25, atol=1e-6)
+np.testing.assert_allclose(cml_boxes[0], jax_boxes[0], rtol=0, atol=2)
+print("Float16 input comparison passed" if input_data.dtype == np.float16
+      else "Input comparison passed")
