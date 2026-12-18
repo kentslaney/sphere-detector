@@ -20,6 +20,7 @@ def jax_density(x):
     if len(x.shape) == 4:
         assert x.shape[:2] == (1, 1)
         x = x.reshape(x.shape[2:])
+    # return Raster(None, x, resolution=config.resolution).seives.nominate(16)
     return Raster(None, x, resolution=config.resolution).opt().predict()
     return jax.tree_util.tree_flatten(
             Raster(None, x, resolution=config.resolution).opt().points)[0]

@@ -118,7 +118,8 @@ class Raster:  # image wrapper non-serializable for JAX
         scaled = jnp.int32(jnp.max(self.shape[::-1] / size) * size)
         resample = self.full.resize(scaled)
         origin = (scaled - self.shape[::-1]) // 2
-        return resample.crop(jnp.unstack(jnp.concat((origin, origin + self.shape[::-1]))))
+        return resample.crop(jnp.unstack(
+            jnp.concat((origin, origin + self.shape[::-1]))))
 
     def __init__(self, im, cache=None, **kw):
         self.full = im
@@ -230,7 +231,9 @@ class Depth:  # JAX depth data entry point
         da2, db2 = self.rotated[..., 0, 0], self.rotated[..., 1, 1]
         sec2 = jnp.where(self.inwards, da2 / (db2 ** 2 * (da2 - db2)), 1)
         p = self.norm * jnp.sqrt(sec2)
-        bound = jnp.linalg.norm(jnp.array(self.depth.shape, dtype=self.depth.dtype))
+        bound = jnp.array(
+                math.sqrt(self.depth.shape[0] ** 2 + self.depth.shape[1] ** 2),
+                dtype=self.depth.dtype)
         return jax.lax.min(bound, p)
 
     @cached_property
