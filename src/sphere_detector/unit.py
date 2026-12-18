@@ -57,8 +57,9 @@ cml_model = ct.convert(
 
 logger.setLevel(logger_level)
 
-cml_out = cml_model.predict({"x": np.array(im4_cml.depth.depth)[None, None]})
-jax_out = jax_density(im4_cml.depth.depth)
+input_data = np.array(im4_cml.depth.depth, dtype=config.input_dtype)[None, None]
+cml_out = cml_model.predict({"x": input_data})
+jax_out = jax_density(input_data)
 fmt_kw = {"sep": "\n", "end": "\n\n"}
 print("CoreML", *[cml_out[k] for k in cml_model.output_description], **fmt_kw)
 print("Jax", *jax_out, **fmt_kw)

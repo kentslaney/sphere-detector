@@ -95,7 +95,9 @@ class Raster:  # image wrapper non-serializable for JAX
 
     @cached_property
     def depth(self):
-        return self.data(1 / self.cache)
+        # Half precision overflows in the curvature and radius calculations.
+        cache = jnp.asarray(self.cache, dtype=jnp.result_type(self.cache, jnp.float32))
+        return self.data(1 / cache)
 
     @property
     def spec(self):
@@ -230,7 +232,9 @@ class Depth:  # JAX depth data entry point
         da2, db2 = self.rotated[..., 0, 0], self.rotated[..., 1, 1]
         sec2 = jnp.where(self.inwards, da2 / (db2 ** 2 * (da2 - db2)), 1)
         p = self.norm * jnp.sqrt(sec2)
-        bound = jnp.linalg.norm(jnp.array(self.depth.shape, dtype=self.depth.dtype))
+        bound = jnp.array(
+                math.sqrt(self.depth.shape[0] ** 2 + self.depth.shape[1] ** 2),
+                dtype=self.depth.dtype)
         return jax.lax.min(bound, p)
 
     @cached_property
@@ -709,6 +713,13 @@ class BinSum:  # holds sum for 2d binary merges
         shifted = jax.lax.dynamic_slice(self.sum, offset, shape)
         return BinSum(jax.lax.reduce_window(shifted, 0., jax.lax.add, *bin_win))
 
+def _skew_covariance(centered, counts):
+    data = centered.reshape((3, centered.shape[1], -1)).transpose((1, 0, 2))
+    # Core ML can miscompute the batched matmul after this reshape and
+    # transpose at full ray length; an explicit reduction avoids it.
+    products = data[:, :, None, :] * data[:, None, :, :]
+    return jnp.sum(products, axis=-1) / counts[:, None, None]
+
 @partial(
         jax.tree_util.register_dataclass,
         data_fields=[
@@ -881,11 +892,7 @@ class AliasedRay:  # represents the curve centers to fit from
         data = jnp.concat((yx, residuals[None]))
         center = jnp.mean(data, (2, 3), where=self.valid, keepdims=True)
         centered = jnp.where(self.valid, data - center, 0)
-        data = centered.reshape(
-                (3, self.candidates, 2 * self.config.rays * self.distance))
-        data = jnp.transpose(data, (1, 0, 2))
-        data_t = jnp.transpose(data, (0, 2, 1))
-        cov = data @ data_t / jnp.sum(self.samples, 1)[:, None, None]
+        cov = _skew_covariance(centered, jnp.sum(self.samples, 1))
         z = jnp.linalg.det(cov[:, :2, :2])
         y = jnp.linalg.det(cov[:, :2, 1:]) / z
         x = jnp.linalg.det(jnp.stack((cov[:, :2, 0], cov[:, :2, 2]), 2)) / z
