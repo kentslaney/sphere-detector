@@ -17,6 +17,9 @@ target = config.resolution
 
 @jax.jit
 def jax_density(x):
+    if len(x.shape) == 4:
+        assert x.shape[:2] == (1, 1)
+        x = x.reshape(x.shape[2:])
     return Raster(None, x, resolution=config.resolution).opt().predict()
     return jax.tree_util.tree_flatten(
             Raster(None, x, resolution=config.resolution).opt().points)[0]
@@ -54,7 +57,7 @@ cml_model = ct.convert(
 
 logger.setLevel(logger_level)
 
-cml_out = cml_model.predict({"_arg0": np.array(im4_cml.depth.depth)})
+cml_out = cml_model.predict({"x": np.array(im4_cml.depth.depth)[None, None]})
 jax_out = jax_density(im4_cml.depth.depth)
 fmt_kw = {"sep": "\n", "end": "\n\n"}
 print("CoreML", *[cml_out[k] for k in cml_model.output_description], **fmt_kw)

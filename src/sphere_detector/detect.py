@@ -118,7 +118,7 @@ class Raster:  # image wrapper non-serializable for JAX
         scaled = jnp.int32(jnp.max(self.shape[::-1] / size) * size)
         resample = self.full.resize(scaled)
         origin = (scaled - self.shape[::-1]) // 2
-        return resample.crop(jnp.concat((origin, origin + self.shape[::-1])))
+        return resample.crop(jnp.unstack(jnp.concat((origin, origin + self.shape[::-1]))))
 
     def __init__(self, im, cache=None, **kw):
         self.full = im
@@ -163,11 +163,21 @@ class Depth:  # JAX depth data entry point
     def sobel(arr):
         kernel = [[-47, -162, -47], [0, 0, 0], [47, 162, 47]]
         l1 = sum(map(abs, sum(kernel, [])))
-        kernel = jnp.array(kernel) / l1
-        kw = { 'boundary': 'fill', 'fillvalue': 0, 'mode': 'same' }
-        return jnp.stack((
-                correlate2d(arr, kernel, **kw),
-                correlate2d(arr, kernel.T, **kw)), -1)
+        kernel = jnp.array(kernel, dtype=arr.dtype) / l1
+
+        arr = arr[None, :, :, None]
+        kernel = jnp.stack((kernel[..., None], kernel.T[..., None]), -1)
+        dims = jax.lax.conv_dimension_numbers(
+                arr.shape, kernel.shape, ('NHWC', 'HWIO', 'NHWC'))
+        out = jax.lax.conv_general_dilated(
+                arr,    # lhs = image tensor
+                kernel, # rhs = conv kernel tensor
+                (1,1),  # window strides
+                'SAME', # padding mode
+                (1,1),  # lhs/image dilation
+                (1,1),  # rhs/kernel dilation
+                dims)   # dimension_numbers
+        return jnp.squeeze(out, 0)
 
     @cached_property
     def norm2(self):
@@ -220,7 +230,7 @@ class Depth:  # JAX depth data entry point
         da2, db2 = self.rotated[..., 0, 0], self.rotated[..., 1, 1]
         sec2 = jnp.where(self.inwards, da2 / (db2 ** 2 * (da2 - db2)), 1)
         p = self.norm * jnp.sqrt(sec2)
-        bound = jnp.linalg.norm(jnp.array(self.depth.shape))
+        bound = jnp.linalg.norm(jnp.array(self.depth.shape, dtype=self.depth.dtype))
         return jax.lax.min(bound, p)
 
     @cached_property
