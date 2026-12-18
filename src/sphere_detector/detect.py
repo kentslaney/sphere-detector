@@ -247,13 +247,13 @@ class Depth:  # JAX depth data entry point
     def masked(self):
         return jnp.where(self.inwards[..., None], self.centers, -1)
 
-    def stat(self, indices):
+    def stat(self, indices, counts):
         return BinStat(
-                indices.stat(self.masked[..., 0]),
-                indices.stat(self.masked[..., 1]),
-                indices.stat(self.radii),
-                indices.stat(self.depth),
-                indices.stat(self.w))
+                indices.stat(self.masked[..., 0], counts),
+                indices.stat(self.masked[..., 1], counts),
+                indices.stat(self.radii, counts),
+                indices.stat(self.depth, counts),
+                indices.stat(self.w, counts))
 
     @jax.jit
     def binned(self):
@@ -267,7 +267,7 @@ class Depth:  # JAX depth data entry point
         bounds = Bounds(
                 self.config, self.depth.shape, 1, bounds, win_prep(counts),
                 jnp.array([0, 0]), jnp.array([0, 0]), None)
-        return Bins(0, bounds, self.stat(indices))
+        return Bins(0, bounds, self.stat(indices, counts))
 
 @partial(
         jax.tree_util.register_dataclass,
@@ -294,11 +294,18 @@ class Scatter2d:  # memory shuffler
         fn = getattr(out.at[self.indices[..., 0], self.indices[..., 1]], mode)
         return fn(jnp.ravel(value), mode="drop")
 
-    def stat(self, values):
+    def stat(self, values, counts):
         values = jnp.ravel(values)
-        return BinAcc(
-                BinSum(self.scatter('add', values, 0.)),
-                BinSum(self.scatter('add', values ** 2, 0.)))
+        # Shift each bin before summation to avoid accumulating large offsets.
+        anchors = self.scatter('min', values, jnp.inf)
+        anchors = jnp.where(counts > 0, anchors, 0)
+        indices = self.indices
+        valid = jnp.all(indices < jnp.array(self.shape), axis=1)
+        shifted = jnp.where(valid, values - anchors[indices[:, 0], indices[:, 1]], 0)
+        shift_means = self.scatter('add', shifted, 0.) / jnp.maximum(counts, 1)
+        means = anchors + shift_means
+        centered = jnp.where(valid, shifted - shift_means[indices[:, 0], indices[:, 1]], 0)
+        return BinAcc(means, self.scatter('add', centered ** 2, 0.))
 
 bin_win = ((2, 2), (2, 2))  # dimensions, strides
 # MIL max_pool only supports float
@@ -405,8 +412,8 @@ class Bounds:  # Tracks the scatter density and boundaries for the sources
 StatContainer = namedtuple("Stat", (
         'center_0th', 'center_1st', 'radius', 'depth', 'w'))
 class BinStat(StatContainer):  # BinAcc for each stat field
-    def merge(self, bounds):
-        return self.__class__(*(x.merge(bounds.offset) for x in self))
+    def merge(self, bounds, counts):
+        return self.__class__(*(x.merge(bounds.offset, counts) for x in self))
 
 @partial(
         jax.tree_util.register_dataclass,
@@ -428,7 +435,7 @@ class Bins:  # wraps boundary tracking with stat tracking
 
     def sifted(self):
         bounds = self.bounds.sifted()
-        return self.__class__(self.level + 1, bounds, self.stats.merge(bounds))
+        return self.__class__(self.level + 1, bounds, self.stats.merge(bounds, self.counts))
 
     @cached_property
     def primaries(self):
@@ -683,35 +690,37 @@ class SiftedMeans(StatContainer):  # convenience property for spacial data
 
 @partial(
         jax.tree_util.register_dataclass,
-        data_fields=["sum", "sum_sq"], meta_fields=[])
+        data_fields=["avg", "m2"], meta_fields=[])
 @dataclass
 class BinAcc:  # holds intermediate data accumulation state
-    sum: any
-    sum_sq: any
+    avg: any
+    m2: any
 
-    def merge(self, offset):
-        return self.__class__(self.sum.merge(offset), self.sum_sq.merge(offset))
+    def merge(self, offset, counts):
+        assert bin_win[0] == bin_win[1] == (2, 2)
+        shape = tuple(i - 1 for i in counts.shape)
+        def quadrants(x):
+            x = jax.lax.dynamic_slice(x, offset, shape)
+            return (x[:-1:2, :-1:2], x[:-1:2, 1::2],
+                    x[1::2, :-1:2], x[1::2, 1::2])
+
+        means, m2s, ns = map(quadrants, (self.avg, self.m2, counts))
+        avg, m2, n = means[0], m2s[0], ns[0]
+        for other_avg, other_m2, other_n in zip(means[1:], m2s[1:], ns[1:]):
+            total = n + other_n
+            safe_total = jnp.maximum(total, 1)
+            delta = other_avg - avg
+            avg = avg + delta * (other_n / safe_total)
+            m2 = m2 + other_m2 + delta ** 2 * (n / safe_total) * other_n
+            n = total
+        return self.__class__(avg, m2)
 
     def mean(self, counts):
-        return self.sum.sum / counts
+        return jnp.where(counts > 0, self.avg, jnp.nan)
 
     def summary(self, counts):
-        mean = self.mean(counts)
-        return Summary(mean, (
-            self.sum_sq.sum - self.sum.sum * mean) / (counts - 1))
-
-@partial(
-        jax.tree_util.register_dataclass,
-        data_fields=["sum"], meta_fields=[])
-@dataclass
-class BinSum:  # holds sum for 2d binary merges
-    sum: any
-
-    def merge(self, offset):
-        assert bin_win[0] == bin_win[1] == (2, 2)
-        shape = [i - 1 for i in self.sum.shape]
-        shifted = jax.lax.dynamic_slice(self.sum, offset, shape)
-        return BinSum(jax.lax.reduce_window(shifted, 0., jax.lax.add, *bin_win))
+        return Summary(self.mean(counts), jnp.where(
+                counts > 1, self.m2 / (counts - 1), jnp.nan))
 
 def _skew_covariance(centered, counts):
     data = centered.reshape((3, centered.shape[1], -1)).transpose((1, 0, 2))
